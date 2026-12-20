@@ -1,0 +1,64 @@
+name: Build daidai Debian armv7 image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout build files
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare armv7 assets
+        run: |
+          set -euxo pipefail
+          mkdir -p assets/rel docker /tmp/ddrel
+          curl -fsSL -o assets/node-v22.14.0-linux-armv7l.tar.xz \
+            https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-armv7l.tar.xz
+          curl -fsSL -o assets/cpython-3.12.13+20260602-armv7-unknown-linux-gnueabihf-install_only.tar.gz \
+            https://github.com/astral-sh/python-build-standalone/releases/download/20260602/cpython-3.12.13+20260602-armv7-unknown-linux-gnueabihf-install_only.tar.gz
+          curl -fsSL -o rel.tar.gz \
+            https://github.com/linzixuanzz/daidai-panel/releases/download/v4.0.10/daidai-linux-armv7.tar.gz
+          tar xzf rel.tar.gz -C /tmp/ddrel
+          cp /tmp/ddrel/daidai-linux-armv7 assets/rel/daidai-server
+          cp /tmp/ddrel/config.yaml assets/rel/config.yaml
+          cp -a /tmp/ddrel/web assets/rel/web
+          curl -fsSL -o src.zip https://codeload.github.com/linzixuanzz/daidai-panel/zip/refs/heads/main
+          unzip -q src.zip
+          cp daidai-panel-main/docker/nginx.conf docker/
+          cp daidai-panel-main/docker/entrypoint.sh docker/
+          cp daidai-panel-main/docker/healthcheck.sh docker/
+          rm -f rel.tar.gz src.zip
+          du -sh assets docker
+
+      - name: Build arm/v7 image
+        run: |
+          set -euxo pipefail
+          docker buildx build --platform linux/arm/v7 \
+            -f Dockerfile -t daidai-panel:debian-armv7 \
+            --output type=docker,dest=image.tar .
+          gzip -9 -c image.tar > daidai-debian-armv7.tar.gz
+          rm -f image.tar
+          ls -lh daidai-debian-armv7.tar.gz
+
+      - name: Publish image as Release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          TAG="build-$(date -u +%Y%m%d%H%M%S)"
+          gh release create "$TAG" daidai-debian-armv7.tar.gz \
+            --title "daidai-panel Debian armv7 ($TAG)" \
+            --notes "daidai-panel v4.0.10 for linux/arm/v7 Debian glibc runtime" \
+            --repo "${{ github.repository }}"
