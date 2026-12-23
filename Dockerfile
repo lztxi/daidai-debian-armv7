@@ -8,8 +8,11 @@
 #   5. 内置 impers armv7 补丁、psyduck 订阅后 hook、cron 映射表（首次启动自动种入，不覆盖已有文件）
 FROM debian:bookworm-slim
 
-# 内置 apt 源替换为清华源（Debian 12 使用 Deb822 格式），加速国内下载
-RUN printf '%s\n' \
+# 先用基础镜像默认源装 ca-certificates（bookworm-slim 不带 CA 证书，
+# 直接换 HTTPS 清华源会报 "No system certificates available"），再换清华源（Deb822 格式）
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && printf '%s\n' \
       'Types: deb' \
       'URIs: https://mirrors.tuna.tsinghua.edu.cn/debian' \
       'Suites: bookworm bookworm-updates' \
@@ -25,7 +28,7 @@ RUN printf '%s\n' \
  && rm -f /etc/apt/sources.list \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      ca-certificates tzdata bash xz-utils curl nginx libatomic1 git \
+      tzdata bash xz-utils curl nginx libatomic1 git \
  && rm -rf /var/lib/apt/lists/* \
  && rm -f /etc/nginx/sites-enabled/default
 
