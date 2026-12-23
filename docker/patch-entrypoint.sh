@@ -3,7 +3,8 @@
 # 幂等：重复执行不会重复插入。
 set -e
 TARGET="${1:-/app/entrypoint.sh}"
-MARK='[ -f /opt/daidai-local/init.sh ] && /bin/sh /opt/daidai-local/init.sh'
+# 必须用 . source 到 PID1 shell：若用 /bin/sh 子进程执行，ulimit -c 0 不会继承给面板与任务进程
+MARK='[ -f /opt/daidai-local/init.sh ] && . /opt/daidai-local/init.sh'
 grep -Fq "$MARK" "$TARGET" && exit 0
 awk -v mark="$MARK" '
   !done && $0 == "set -e" {
