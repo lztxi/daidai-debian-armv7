@@ -1,10 +1,37 @@
-name: Build daidai Debian armv7 image
+name: Build & Update daidai Debian armv7 image
 
+# 自动跟随上游 linzixuanzz/daidai-panel 最新 release，构建带本地增强的 armv7 Debian/glibc 镜像。
+# 产物同时发布到：
+#   1. GHCR: ghcr.io/<owner>/<repo>:<上游版本>-debian-armv7 与 :latest
+#   2. 本仓库 Release 附件: daidai-debian-armv7.tar.gz（docker load -i 可离线导入）
 on:
+  schedule:
+    - cron: '17 3 * * 1'   # 每周一 11:17 北京时间检查上游更新
   workflow_dispatch:
+    inputs:
+      version:
+        description: '指定上游 tag（留空 = 自动取最新 release）'
+        required: false
+        default: ''
+      force:
+        description: '即使该版本已构建过也强制重建'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  packages: write
+
+concurrency:
+  group: daidai-debian-armv7
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: linzixuanzz/daidai-panel
+  IMAGE_NAME: daidai-panel:debian-armv7
+  NODE_VERSION: '22.14.0'
+  CPYTHON_RELEASE: '20260602'
+  CPYTHON_VERSION: '3.12.13'
 
 jobs:
   build:
@@ -14,51 +41,127 @@ jobs:
       - name: Checkout build files
         uses: actions/checkout@v4
 
+      - name: Resolve upstream version & skip if unchanged
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          RELEASE_TAG="${VER}-debian-armv7"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          if [ "${{ inputs.force }}" != "true" ] \
+             && gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::上游 ${VER} 已构建过，跳过本次执行（需要重建请勾选 force）"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up QEMU
+        if: steps.upstream.outputs.changed == 'true'
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Buildx
+        if: steps.upstream.outputs.changed == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Prepare armv7 assets
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euxo pipefail
+          set -euo pipefail
+          VER="${{ steps.upstream.outputs.version }}"
           mkdir -p assets/rel docker /tmp/ddrel
-          curl -fsSL -o assets/node-v22.14.0-linux-armv7l.tar.xz \
-            https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-armv7l.tar.xz
-          curl -fsSL -o assets/cpython-3.12.13+20260602-armv7-unknown-linux-gnueabihf-install_only.tar.gz \
-            https://github.com/astral-sh/python-build-standalone/releases/download/20260602/cpython-3.12.13+20260602-armv7-unknown-linux-gnueabihf-install_only.tar.gz
-          curl -fsSL -o rel.tar.gz \
-            https://github.com/linzixuanzz/daidai-panel/releases/download/v4.0.10/daidai-linux-armv7.tar.gz
+
+          # Node 22 armv7l (glibc)
+          curl -fsSL -o assets/node-v${NODE_VERSION}-linux-armv7l.tar.xz \
+            "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-armv7l.tar.xz"
+
+          # python-build-standalone armv7 (glibc)
+          curl -fsSL -o "assets/cpython-${CPYTHON_VERSION}+${CPYTHON_RELEASE}-armv7-unknown-linux-gnueabihf-install_only.tar.gz" \
+            "https://github.com/astral-sh/python-build-standalone/releases/download/${CPYTHON_RELEASE}/cpython-${CPYTHON_VERSION}+${CPYTHON_RELEASE}-armv7-unknown-linux-gnueabihf-install_only.tar.gz"
+
+          # 上游对应版本的 armv7 发行包（从 release assets 动态取下载地址）
+          REL_URL=$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${VER}" \
+            --jq '.assets[] | select(.name == "daidai-linux-armv7.tar.gz") | .browser_download_url')
+          [ -n "$REL_URL" ] || { echo "上游 release ${VER} 缺少 daidai-linux-armv7.tar.gz" >&2; exit 1; }
+          curl -fsSL -o rel.tar.gz "$REL_URL"
           tar xzf rel.tar.gz -C /tmp/ddrel
           cp /tmp/ddrel/daidai-linux-armv7 assets/rel/daidai-server
           cp /tmp/ddrel/config.yaml assets/rel/config.yaml
           cp -a /tmp/ddrel/web assets/rel/web
-          curl -fsSL -o src.zip https://codeload.github.com/linzixuanzz/daidai-panel/zip/refs/heads/main
+
+          # 同 tag 的 docker 配置（nginx.conf / entrypoint.sh / healthcheck.sh）
+          curl -fsSL -o src.zip "https://codeload.github.com/${UPSTREAM_REPO}/zip/refs/tags/${VER}"
           unzip -q src.zip
-          cp daidai-panel-main/docker/nginx.conf docker/
-          cp daidai-panel-main/docker/entrypoint.sh docker/
-          cp daidai-panel-main/docker/healthcheck.sh docker/
+          SRC_DIR=$(find . -maxdepth 1 -type d -name 'daidai-panel-*' | head -1)
+          [ -n "$SRC_DIR" ] || { echo "源码包目录未找到" >&2; exit 1; }
+          cp "$SRC_DIR/docker/nginx.conf" docker/
+          cp "$SRC_DIR/docker/entrypoint.sh" docker/
+          cp "$SRC_DIR/docker/healthcheck.sh" docker/
           rm -f rel.tar.gz src.zip
-          du -sh assets docker
+          du -sh assets docker local
 
       - name: Build arm/v7 image
+        if: steps.upstream.outputs.changed == 'true'
         run: |
-          set -euxo pipefail
+          set -euo pipefail
           docker buildx build --platform linux/arm/v7 \
-            -f Dockerfile -t daidai-panel:debian-armv7 \
+            -f Dockerfile -t "${IMAGE_NAME}" \
             --output type=docker,dest=image.tar .
           gzip -9 -c image.tar > daidai-debian-armv7.tar.gz
           rm -f image.tar
           ls -lh daidai-debian-armv7.tar.gz
 
+      - name: Push to GHCR
+        if: steps.upstream.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          VER="${{ steps.upstream.outputs.version }}"
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          GHCR="ghcr.io/${{ github.repository }}"
+          docker load -i daidai-debian-armv7.tar.gz
+          docker tag "${IMAGE_NAME}" "${GHCR}:${VER}-debian-armv7"
+          docker tag "${IMAGE_NAME}" "${GHCR}:latest"
+          docker push "${GHCR}:${VER}-debian-armv7"
+          docker push "${GHCR}:latest"
+
       - name: Publish image as Release asset
+        if: steps.upstream.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euxo pipefail
-          TAG="build-$(date -u +%Y%m%d%H%M%S)"
-          gh release create "$TAG" daidai-debian-armv7.tar.gz \
-            --title "daidai-panel Debian armv7 ($TAG)" \
-            --notes "daidai-panel v4.0.10 for linux/arm/v7 Debian glibc runtime" \
-            --repo "${{ github.repository }}"
+          set -euo pipefail
+          VER="${{ steps.upstream.outputs.version }}"
+          TAG="${{ steps.upstream.outputs.release_tag }}"
+          NOTES="daidai-panel ${VER} for linux/arm/v7 (Debian glibc runtime)
+          本地增强：清华源 + git + npm/pip 国内镜像 + requests 兜底 + ulimit -c 0 + impers armv7 补丁 + psyduck hook/cron 映射表"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" daidai-debian-armv7.tar.gz --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" daidai-debian-armv7.tar.gz \
+              --title "daidai-panel ${VER} (Debian armv7)" \
+              --notes "$NOTES" \
+              --repo "${{ github.repository }}"
+          fi
+
+      - name: Summary
+        if: steps.upstream.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="${{ steps.upstream.outputs.version }}"
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ## daidai Debian armv7 镜像已更新
+          - 上游版本：**${VER}**
+          - GHCR：\`docker pull ghcr.io/${{ github.repository }}:${VER}-debian-armv7\`
+          - 离线包：本仓库 Release \`${{ steps.upstream.outputs.release_tag }}\` 的 \`daidai-debian-armv7.tar.gz\`
+          - 本地增强：清华 apt 源 / git / npm+pip 国内镜像 / requests / ulimit -c 0 / impers armv7 补丁 / psyduck hook + cron 映射
+          EOF
